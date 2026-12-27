@@ -142,12 +142,25 @@ fn main(
         var g2: f32;
         var b0: f32;
         if is_mtk {
-            let w0 = raw_words[(row0 + left * 2u) >> 2u];
-            let w1 = raw_words[(row1 + left * 2u) >> 2u];
-            let p00 = f32(min((w0 & 0xffffu) >> 4u, 1023u));
-            let p10 = f32(min((w0 >> 20u), 1023u));
-            let p01 = f32(min((w1 & 0xffffu) >> 4u, 1023u));
-            let p11 = f32(min((w1 >> 20u), 1023u));
+            // Average matching Bayer sites before the black clamp and tone curve.
+            // A partial block at the crop edge is already excluded by floor(seen / step).
+            let side = min(step, 3u);
+            var sum = vec4<u32>(0u);
+            for (var dy = 0u; dy < side; dy++) {
+                let base = ((top + 2u * dy) * stride + left * 2u) >> 2u;
+                for (var dx = 0u; dx < side; dx++) {
+                    let a = raw_words[base + dx];
+                    let b = raw_words[base + dx + (stride >> 2u)];
+                    let codes = vec4<u32>((a & 0xffffu) >> 4u, a >> 20u,
+                                          (b & 0xffffu) >> 4u, b >> 20u);
+                    sum += min(codes, vec4<u32>(1023u));
+                }
+            }
+            let mean = vec4<f32>(sum) / f32(side * side);
+            let p00 = mean.x;
+            let p10 = mean.y;
+            let p01 = mean.z;
+            let p11 = mean.w;
             r0 = pick4(p00, p10, p01, p11, params.cell_dx.x, params.cell_dy.x);
             g1 = pick4(p00, p10, p01, p11, params.cell_dx.y, params.cell_dy.y);
             g2 = pick4(p00, p10, p01, p11, params.cell_dx.z, params.cell_dy.z);

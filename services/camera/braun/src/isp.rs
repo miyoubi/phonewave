@@ -397,6 +397,41 @@ pub fn srgb(v: f32) -> f32 {
     }
 }
 
+// Keep Bayer phases separate when reducing a MediaTek S*14 preview. The
+// capture stores a 10-bit code in bits 4..13. At most nine fit easily in u16.
+fn mtk_preview_cell(data: &[u8], stride: usize, step: usize) -> [u16; 4] {
+    let side = step.min(3);
+    let mut sum = [0u16; 4];
+    for dy in 0..side {
+        for dx in 0..side {
+            let base = 2 * dy * stride + 4 * dx;
+            for (i, value) in sum.iter_mut().enumerate() {
+                let off = base + i / 2 * stride + i % 2 * 2;
+                *value += (u16::from_le_bytes([data[off], data[off + 1]]) >> 4).min(1023);
+            }
+        }
+    }
+    let count = (side * side) as u16;
+    sum.map(|v| (v + count / 2) / count)
+}
+
+#[test]
+fn mtk_preview_reduces_noise_without_mixing_colours() {
+    let mut frame = [0u8; 6 * 16];
+    for y in 0..6 {
+        for x in 0..6 {
+            let site = 2 * (y % 2) + x % 2;
+            let code = [100u16, 200, 300, 400][site] + (x / 2 + y / 2) as u16;
+            let off = y * 16 + x * 2;
+            frame[off..off + 2].copy_from_slice(&(code << 4).to_le_bytes());
+        }
+    }
+    assert_eq!(mtk_preview_cell(&frame, 16, 1), [100, 200, 300, 400]);
+    assert_eq!(mtk_preview_cell(&frame, 16, 2), [101, 201, 301, 401]);
+    assert_eq!(mtk_preview_cell(&frame, 16, 3), [102, 202, 302, 402]);
+    assert_eq!(mtk_preview_cell(&frame[72..], 16, 1), [104, 204, 304, 404]);
+}
+
 /// Renders frame `data` (`stride` bytes a row) of `camera` to an
 /// upright preview with `rendering` and `digital` gain, and gathers its
 /// statistics. `zoom` crops the middle of the frame: the preview and the
@@ -524,13 +559,9 @@ pub fn preview(
                                 let cell_x = first_x + x * step;
                                 let left = cell_x * 2;
                                 let raw: [u16; 4] = if is_mtk {
-                                    let s = |(dx, dy): (usize, usize)| {
-                                        let off = (left + dx) * 2;
-                                        let row = rows[dy];
-                                        (u16::from_le_bytes([row[off], row[off + 1]]) >> 4)
-                                            .min(1023)
-                                    };
-                                    [s(cell[0]), s(cell[1]), s(cell[2]), s(cell[3])]
+                                    let offset = top * stride + left * 2;
+                                    let sites = mtk_preview_cell(&data[offset..], stride, step);
+                                    cell.map(|(dx, dy)| sites[dy * 2 + dx])
                                 } else {
                                     let s = |(dx, dy): (usize, usize)| {
                                         let px = left + dx;
