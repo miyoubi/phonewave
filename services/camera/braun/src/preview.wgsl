@@ -10,7 +10,7 @@ struct Params {
     // [stride, first_x, first_y, step]
     dims1: vec4<u32>,
     // [cells_x, cells_y, rotation, flags]
-    // flags: bit 0 = mirror, bit 1 = is_mtk, bit 2 = has_shading, bit 3 = cleanup
+    // flags: bit 0 = mirror, bit 1 = is_mtk, bit 2 = has_shading, bit 3 = cleanup, bit 4 = monochrome
     dims2: vec4<u32>,
     // Bayer cell offsets for [R, G1, G2, B]
     cell_dx: vec4<u32>,
@@ -175,6 +175,13 @@ fn main(
             g1 = read_sample_qcom(g1_row, left + params.cell_dx.y);
             g2 = read_sample_qcom(g2_row, left + params.cell_dx.z);
             b0 = read_sample_qcom(b_row, left + params.cell_dx.w);
+        }
+        if (flags & 16u) != 0u {
+            let y0 = round((r0 + g1 + g2 + b0) * 0.25);
+            r0 = y0;
+            g1 = y0;
+            g2 = y0;
+            b0 = y0;
         }
         let brightest = max(max(r0, g1), max(g2, b0));
 

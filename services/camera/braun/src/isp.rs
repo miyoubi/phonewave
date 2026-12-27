@@ -573,6 +573,11 @@ pub fn preview(
                                     };
                                     [s(cell[0]), s(cell[1]), s(cell[2]), s(cell[3])]
                                 };
+                                let raw = if matches!(camera.bayer, crate::camera::Bayer::Mono) {
+                                    [(raw.iter().sum::<u16>() + 2) / 4; 4]
+                                } else {
+                                    raw
+                                };
                                 let brightest = raw[0].max(raw[1]).max(raw[2]).max(raw[3]);
                                 let mut rgb = if let Some(shader) = &shader {
                                     let [sr, sg, sb] = shader.at(cell_x);

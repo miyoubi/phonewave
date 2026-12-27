@@ -899,7 +899,8 @@ impl GpuSession {
         let flags = u32::from(camera.mirror)
             | (u32::from(is_mtk) << 1)
             | (u32::from(has_shading) << 2)
-            | (u32::from(camera.denoise) << 3);
+            | (u32::from(camera.denoise) << 3)
+            | (u32::from(matches!(camera.bayer, crate::camera::Bayer::Mono)) << 4);
 
         let mut shading = [[1.0f32; 4]; SHADING_NODES];
         if has_shading {

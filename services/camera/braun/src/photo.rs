@@ -372,8 +372,18 @@ pub fn develop(
             };
         }
     }
-    let rgb = demosaic(&numerator, camera.bayer.cell());
-    drop(numerator);
+    // Each monochrome sample is already a full-resolution intensity.
+    enum Developed {
+        Mono(Plane),
+        Colour(Rgb),
+    }
+    let image = if matches!(camera.bayer, crate::camera::Bayer::Mono) {
+        Developed::Mono(numerator)
+    } else {
+        let rgb = demosaic(&numerator, camera.bayer.cell());
+        drop(numerator);
+        Developed::Colour(rgb)
+    };
     let merged = started.elapsed();
 
     // White balance, the preview's digital gain, the matrix, the tone the
@@ -389,11 +399,14 @@ pub fn develop(
     for y in 0..height {
         for x in 0..width {
             let at = y * width + x;
-            let [r, g, b] = [
-                rgb[0].data[at] * wr,
-                rgb[1].data[at] * wg,
-                rgb[2].data[at] * wb,
-            ]
+            let [r, g, b] = match &image {
+                Developed::Colour(rgb) => [
+                    rgb[0].data[at] * wr,
+                    rgb[1].data[at] * wg,
+                    rgb[2].data[at] * wb,
+                ],
+                Developed::Mono(plane) => [plane.data[at]; 3],
+            }
             .map(|value| lift(value * scale, digital));
             let colour = if shortest_clipped[y / 2 * cells_x + x / 2] {
                 [TONE_RANGE; 3]
@@ -411,7 +424,7 @@ pub fn develop(
             pixels[pixel..pixel + 3].copy_from_slice(&tone.display(colour));
         }
     }
-    drop(rgb);
+    drop(image);
     let (pixels, out_width, out_height) = crop(pixels, out_width, out_height, zoom);
     let (pixels, out_width, out_height) = match size {
         Some(size) => fit(pixels, out_width, out_height, size),

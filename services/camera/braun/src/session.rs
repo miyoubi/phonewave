@@ -267,6 +267,11 @@ impl Session {
             .expose(exposure.lines, exposure.gain)
             .map_err(failed)?;
         let mut rendering = Rendering::neutral(&camera.colour);
+        let monochrome = matches!(camera.bayer, crate::camera::Bayer::Mono);
+        if monochrome {
+            rendering.wb = [1.0; 3];
+            rendering.ccm = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
+        }
         let mut sweep = camera
             .lens
             .as_ref()
@@ -389,7 +394,9 @@ impl Session {
                     .map_err(failed)?;
                 since_exposure = 0;
             }
-            isp::balance(&stats, &mut rendering, &camera.colour, exposure.digital);
+            if !monochrome {
+                isp::balance(&stats, &mut rendering, &camera.colour, exposure.digital);
+            }
             if let Some(active) = &mut sweep
                 && step_sweep(active, bgra, pw, ph, &device, &mut focus).map_err(failed)?
             {
