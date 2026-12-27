@@ -335,16 +335,16 @@ impl Session {
 
             let frame = device.latest_frame().map_err(failed)?;
             let mut cpu_preview = None;
-            let (bgra, pw, ph, stats) = if let Some(gs) = &mut gpu_session {
+            let (bgra, pw, ph, stats, filtered) = if let Some(gs) = &mut gpu_session {
                 match gs.preview(
                     frame.index,
                     frame.data,
                     &camera,
                     &rendering,
-                    exposure.digital,
+                    exposure,
                     self.zoom,
                 ) {
-                    Ok(result) => result,
+                    Ok((data, w, h, stats)) => (data, w, h, stats, true),
                     Err(error) => {
                         eprintln!(
                             "braun: {}: GPU preview failed ({error}); falling back to CPU",
@@ -362,7 +362,7 @@ impl Session {
                         );
                         let (w, h) = (preview.width, preview.height);
                         let preview = cpu_preview.insert(preview);
-                        (preview.bgra.as_slice(), w, h, stats)
+                        (preview.bgra.as_slice(), w, h, stats, false)
                     }
                 }
             } else {
@@ -377,7 +377,7 @@ impl Session {
                 );
                 let (w, h) = (preview.width, preview.height);
                 let preview = cpu_preview.insert(preview);
-                (preview.bgra.as_slice(), w, h, stats)
+                (preview.bgra.as_slice(), w, h, stats, false)
             };
             since_exposure += 1;
             if since_exposure >= AE_EVERY
@@ -395,8 +395,8 @@ impl Session {
             {
                 sweep = None;
             }
-            // Meter and focus on the unfiltered frame, then clean up the display copy.
-            let bgra = if camera.denoise {
+            // Vulkan handles cleanup before readback. Match it on CPU fallback.
+            let bgra = if camera.denoise && !filtered {
                 let noise = (exposure.gain * exposure.digital - 1.0) / 15.0;
                 crate::finish::filter::<4>(bgra, &mut finished, pw, noise);
                 finished.as_slice()

@@ -10,7 +10,7 @@ struct Params {
     // [stride, first_x, first_y, step]
     dims1: vec4<u32>,
     // [cells_x, cells_y, rotation, flags]
-    // flags: bit 0 = mirror, bit 1 = is_mtk, bit 2 = has_shading
+    // flags: bit 0 = mirror, bit 1 = is_mtk, bit 2 = has_shading, bit 3 = cleanup
     dims2: vec4<u32>,
     // Bayer cell offsets for [R, G1, G2, B]
     cell_dx: vec4<u32>,
@@ -19,7 +19,7 @@ struct Params {
     levels: vec4<f32>,
     // [wb_r, wb_g, wb_b, digital]
     wb_dig: vec4<f32>,
-    // 3x3 colour correction matrix (rows)
+    // 3x3 colour correction matrix (rows), ccm0.w = noise strength
     ccm0: vec4<f32>,
     ccm1: vec4<f32>,
     ccm2: vec4<f32>,
@@ -114,6 +114,7 @@ fn main(
     let out_width = params.dims0.z;
     let rotation = params.dims2.z;
     let flags = params.dims2.w;
+    let offset = select(0u, width * height, (flags & 8u) != 0u);
     let mirror = (flags & 1u) != 0u;
     let is_mtk = (flags & 2u) != 0u;
     let has_shading = (flags & 4u) != 0u;
@@ -252,7 +253,7 @@ fn main(
             if mirror {
                 ox = out_width - 1u - ox;
             }
-            out_bgra[oy * out_width + ox] = tile[lid.x * 17u + lid.y];
+            out_bgra[offset + oy * out_width + ox] = tile[lid.x * 17u + lid.y];
         }
     } else if x < width && y < height {
         var ox = select(x, width - 1u - x, rotation == 180u);
@@ -260,6 +261,54 @@ fn main(
         if mirror {
             ox = out_width - 1u - ox;
         }
-        out_bgra[oy * out_width + ox] = pixel;
+        out_bgra[offset + oy * out_width + ox] = pixel;
     }
+}
+
+// Same symmetric transform as finish::filter. Work in display codes and
+// keep the source plane immutable, including across workgroup boundaries.
+fn channels(i: u32) -> vec3<f32> {
+    let c = unpack4x8unorm(out_bgra[i]).xyz * 255.0;
+    return vec3<f32>(round(dot(c, vec3<f32>(0.25, 0.5, 0.25))),
+                     c.x - c.z, 2.0 * c.y - c.x - c.z);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn cleanup(@builtin(global_invocation_id) id: vec3<u32>) {
+    let w = params.dims0.z;
+    let h = params.dims0.w;
+    if id.x >= w || id.y >= h { return; }
+    let dst = id.y * w + id.x;
+    let src = dst + w * h;
+    let pixel = out_bgra[src];
+    if id.x < 2u || id.y < 2u || id.x + 2u >= w || id.y + 2u >= h {
+        out_bgra[dst] = pixel;
+        return;
+    }
+    let limit = 6.0 + floor(params.ccm0.w * 18.0);
+    let centre = channels(src);
+    var sum = vec3<f32>(0.0);
+    var weight = 2.0;
+    var fringe = vec2<f32>(0.0);
+    var edge = false;
+    for (var axis = 0u; axis < 2u; axis++) {
+        let d = select(1u, w, axis == 1u);
+        let a = channels(src - 2u*d);
+        let b = channels(src + 2u*d);
+        let diff = abs(a - b);
+        if diff.x > 44.0 && diff.y + diff.z < 32.0 {
+            fringe = 0.5 * (a.yz + b.yz) - centre.yz;
+            edge = true;
+        }
+        for (var side = 0u; side < 2u; side++) {
+            let delta = channels(select(src - d, src + d, side == 1u)) - centre;
+            let ad = abs(delta);
+            let accept = ad.x <= 2.0 * limit + 12.0 && ad.y + ad.z < 96.0;
+            sum += select(vec3<f32>(0.0), delta, vec3<bool>(ad.x <= limit, accept, accept));
+            weight += select(0.0, 1.0, accept);
+        }
+    }
+    let uv = select(sum.yz / weight, fringe, edge) * vec2<f32>(0.5, 0.25);
+    let delta = vec3<f32>(uv.x - uv.y, uv.y, -uv.x - uv.y) + vec3<f32>(sum.x / 6.0);
+    out_bgra[dst] = pack4x8unorm(unpack4x8unorm(pixel) + vec4<f32>(delta / 255.0, 0.0));
 }

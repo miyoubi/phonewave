@@ -69,6 +69,7 @@ pub struct Gpu {
     descriptor_set_layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
+    cleanup: vk::Pipeline,
     tone_buffer: vk::Buffer,
     tone_memory: vk::DeviceMemory,
     tone_size: vk::DeviceSize,
@@ -232,22 +233,32 @@ impl Gpu {
             let shader_module = unsafe { device.create_shader_module(&shader_info, None) }
                 .map_err(|err| format!("create shader module: {err}"))?;
 
-            let entry_name = CString::new("main").unwrap();
-            let stage = vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::COMPUTE)
-                .module(shader_module)
-                .name(&entry_name);
-            let cp_info = vk::ComputePipelineCreateInfo::default()
-                .stage(stage)
-                .layout(pipeline_layout);
-            // SAFETY: valid compute pipeline info.
-            let pipeline_res = unsafe {
-                device.create_compute_pipelines(vk::PipelineCache::null(), &[cp_info], None)
+            let entries = [
+                CString::new("main").unwrap(),
+                CString::new("cleanup").unwrap(),
+            ];
+            let pipelines = entries.each_ref().map(|entry| {
+                let stage = vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::COMPUTE)
+                    .module(shader_module)
+                    .name(entry);
+                vk::ComputePipelineCreateInfo::default()
+                    .stage(stage)
+                    .layout(pipeline_layout)
+            });
+            // SAFETY: the module and both entry names outlive this call.
+            let compiled = unsafe {
+                device.create_compute_pipelines(vk::PipelineCache::null(), &pipelines, None)
             };
             // SAFETY: shader module is no longer needed after pipeline creation.
             unsafe { device.destroy_shader_module(shader_module, None) };
-            let pipeline =
-                pipeline_res.map_err(|(_, err)| format!("create compute pipeline: {err}"))?[0];
+            let compiled = compiled.map_err(|(partial, err)| {
+                // SAFETY: Vulkan returns null for each pipeline it couldn't create.
+                for pipeline in partial {
+                    unsafe { device.destroy_pipeline(pipeline, None) };
+                }
+                format!("create compute pipelines: {err}")
+            })?;
 
             // Upload immutable tone LUT once into a GPU-readable buffer.
             let tone = Tone::new();
@@ -281,7 +292,8 @@ impl Gpu {
                 external_memory_fd,
                 descriptor_set_layout,
                 pipeline_layout,
-                pipeline,
+                pipeline: compiled[0],
+                cleanup: compiled[1],
                 tone_buffer,
                 tone_memory,
                 tone_size: tone_bytes,
@@ -315,7 +327,9 @@ impl Gpu {
         dmabufs: &[Option<(RawFd, usize)>],
         max_raw_bytes: usize,
     ) -> Result<GpuSession, String> {
-        let out_bytes = isp::largest_preview(camera).max(4) as vk::DeviceSize;
+        // The second pass reads an immutable image in the upper half.
+        let planes = if camera.denoise { 2 } else { 1 };
+        let out_bytes = (planes * isp::largest_preview(camera).max(4)) as vk::DeviceSize;
         let stats_bytes = (STATS_U32S * size_of::<u32>()) as vk::DeviceSize;
         let params_bytes = size_of::<Params>() as vk::DeviceSize;
 
@@ -647,6 +661,7 @@ impl Drop for Gpu {
             let _ = self.device.device_wait_idle();
             self.device.destroy_buffer(self.tone_buffer, None);
             self.device.free_memory(self.tone_memory, None);
+            self.device.destroy_pipeline(self.cleanup, None);
             self.device.destroy_pipeline(self.pipeline, None);
             self.device
                 .destroy_pipeline_layout(self.pipeline_layout, None);
@@ -858,7 +873,7 @@ impl GpuSession {
         raw_data: &[u8],
         camera: &Camera,
         rendering: &Rendering,
-        digital: f32,
+        exposure: isp::Exposure,
         zoom: f32,
     ) -> Result<(&[u8], usize, usize, Stats), String> {
         let cells_x = camera.width as usize / 2;
@@ -870,7 +885,7 @@ impl GpuSession {
         let height = seen_y / step;
         let (out_width, out_height) = turned(width, height, camera.rotation);
         let out_bytes = out_width * out_height * 4;
-        if out_bytes > self.out_buf.size as usize {
+        if out_bytes * (1 + usize::from(camera.denoise)) > self.out_buf.size as usize {
             return Err("preview output exceeds allocated GPU buffer".into());
         }
 
@@ -881,8 +896,10 @@ impl GpuSession {
         let knee = clip - CLIP_RAMP;
         let has_shading = !camera.colour.shading.is_empty();
         let is_mtk = matches!(camera.pipeline, Pipeline::MtkSeninf { .. });
-        let flags =
-            u32::from(camera.mirror) | (u32::from(is_mtk) << 1) | (u32::from(has_shading) << 2);
+        let flags = u32::from(camera.mirror)
+            | (u32::from(is_mtk) << 1)
+            | (u32::from(has_shading) << 2)
+            | (u32::from(camera.denoise) << 3);
 
         let mut shading = [[1.0f32; 4]; SHADING_NODES];
         if has_shading {
@@ -918,8 +935,18 @@ impl GpuSession {
                 cell[3].1 as u32,
             ],
             levels: [black, scale, clip, knee],
-            wb_dig: [rendering.wb[0], rendering.wb[1], rendering.wb[2], digital],
-            ccm0: [m[0], m[1], m[2], 0.0],
+            wb_dig: [
+                rendering.wb[0],
+                rendering.wb[1],
+                rendering.wb[2],
+                exposure.digital,
+            ],
+            ccm0: [
+                m[0],
+                m[1],
+                m[2],
+                ((exposure.gain * exposure.digital - 1.0) / 15.0).clamp(0.0, 1.0),
+            ],
             ccm1: [m[3], m[4], m[5], 0.0],
             ccm2: [m[6], m[7], m[8], 0.0],
             shading,
@@ -1004,6 +1031,28 @@ impl GpuSession {
                 (height as u32).div_ceil(WORKGROUP_SIZE),
                 1,
             );
+
+            if camera.denoise {
+                let ready = [vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ)];
+                device.cmd_pipeline_barrier(
+                    cb,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &ready,
+                    &[],
+                    &[],
+                );
+                device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.gpu.cleanup);
+                device.cmd_dispatch(
+                    cb,
+                    (out_width as u32).div_ceil(WORKGROUP_SIZE),
+                    (out_height as u32).div_ceil(WORKGROUP_SIZE),
+                    1,
+                );
+            }
 
             let post_barrier = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_WRITE)
