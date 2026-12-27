@@ -98,7 +98,13 @@ fn load<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>, String> 
 
 /// The profile of sensor model `model` (its driver's name), if braun has one.
 pub fn sensor(model: &str) -> Result<Option<SensorProfile>, String> {
-    load(&Path::new(SENSORS).join(model).with_extension("toml"))
+    let file = Path::new(model).with_extension("toml");
+    // A device update can introduce a sensor before the rootfs knows it.
+    // Use the same profiles for the system service and standalone tools.
+    if let Some(profile) = load_tail("braun-sensors", &file)? {
+        return Ok(Some(profile));
+    }
+    load(&Path::new(SENSORS).join(file))
 }
 
 /// The device's calibration of camera `id`, if it has one: /etc's, which
@@ -109,13 +115,17 @@ pub fn calibration(id: &str) -> Result<Option<Calibration>, String> {
     if etc.exists() {
         return load(&etc);
     }
+    load_tail("braun", &file)
+}
+
+fn load_tail<T: for<'de> Deserialize<'de>>(dir: &str, file: &Path) -> Result<Option<T>, String> {
     let Ok(release) = std::fs::read_to_string("/proc/sys/kernel/osrelease") else {
         return Ok(None);
     };
     load(
         &Path::new("/usr/lib/modules")
             .join(release.trim())
-            .join("braun")
+            .join(dir)
             .join(file),
     )
 }
