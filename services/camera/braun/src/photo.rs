@@ -417,6 +417,15 @@ pub fn develop(
         Some(size) => fit(pixels, out_width, out_height, size),
         None => (pixels, out_width, out_height),
     };
+    let pixels = if camera.denoise {
+        let mut finished = Vec::new();
+        let longest = camera.line_us * camera.max_lines as f32;
+        let noise = (base * digital / longest - 1.0) / 15.0;
+        crate::finish::filter::<3>(&pixels, &mut finished, out_width, noise);
+        finished
+    } else {
+        pixels
+    };
     let mut file = std::io::BufWriter::new(out);
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, QUALITY)
         .encode(

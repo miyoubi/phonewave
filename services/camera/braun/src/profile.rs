@@ -46,6 +46,9 @@ pub struct GainModel {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Calibration {
+    /// Apply edge-aware noise and false-colour reduction after tone mapping.
+    #[serde(default)]
+    pub denoise: bool,
     pub role: Option<Role>,
     /// The zoom at which the main camera shows what this one does: 0.6 for
     /// an ultrawide that sees as far around as the main camera at 0.6x.

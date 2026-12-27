@@ -277,6 +277,7 @@ impl Session {
         let slot_bytes = isp::largest_preview(&camera);
         let mut shared = Shared::create(SLOTS * slot_bytes).map_err(failed)?;
         let mut held = [false; SLOTS];
+        let mut finished = Vec::new();
         let (width, height) = camera.upright();
         let opened = Reply::Opened {
             width,
@@ -394,6 +395,14 @@ impl Session {
             {
                 sweep = None;
             }
+            // Meter and focus on the unfiltered frame, then clean up the display copy.
+            let bgra = if camera.denoise {
+                let noise = (exposure.gain * exposure.digital - 1.0) / 15.0;
+                crate::finish::filter::<4>(bgra, &mut finished, pw, noise);
+                finished.as_slice()
+            } else {
+                bgra
+            };
             // A client still reading every slot misses this frame.
             if let Some(slot) = held.iter().position(|held| !held)
                 && shared.write(slot * slot_bytes, bgra)

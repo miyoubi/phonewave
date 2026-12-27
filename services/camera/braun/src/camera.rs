@@ -261,6 +261,7 @@ pub struct Camera {
     pub colour: Colour,
     /// The calibration has its colour.
     pub tuned: bool,
+    pub denoise: bool,
     /// What was assumed for it, or left out.
     pub notes: Vec<String>,
 }
@@ -520,6 +521,7 @@ fn probe(graph: &Graph, media: &Path, entity: &Entity) -> Result<Camera, String>
         lens,
         colour: Colour::untuned(),
         tuned: false,
+        denoise: false,
         notes,
     })
 }
@@ -530,6 +532,7 @@ fn clockwise(correction: u32) -> u32 {
 }
 
 fn calibrate(camera: &mut Camera, calibration: &Calibration) {
+    camera.denoise = calibration.denoise;
     camera.role = calibration.role;
     camera.zoom = calibration
         .zoom
